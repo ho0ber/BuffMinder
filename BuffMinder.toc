@@ -1,7 +1,7 @@
 ## Interface: 16001
 ## Title: BuffMinder
 ## Notes: Shift-click a buff to track it on this character. Shows a big reminder when a tracked buff is missing (out of combat).
-## Version: 0.1.0
+## Version: 0.1.1
 ## SavedVariables: BuffMinderDB
 ## SavedVariablesPerCharacter: BuffMinderCharDB
 

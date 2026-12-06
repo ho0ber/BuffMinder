@@ -11,6 +11,7 @@ local DEFAULTS = {
   size = 64,           -- icon size
   names = true,        -- buff name under each icon
   pulse = true,        -- pulsing icons
+  grow = "center",     -- which part of the row stays put as it grows: "left", "center" or "right"
   hideResting = false, -- no reminders in inns and cities
   click = true,        -- click a reminder to cast the buff (out of combat)
   x = 0, y = 150,      -- offset of the reminder row from the screen centre
@@ -426,16 +427,34 @@ local missing = {}
 local dragging = false
 local ApplyClicks -- forward
 
+-- db.x / db.y place the row's fixed point: its left end, middle or right end, depending on db.grow. The row
+-- extends away from that point as reminders are added, so the fixed point never moves.
+local GROW_POINT = { left = "LEFT", center = "CENTER", right = "RIGHT" }
+
+local function PlaceAnchor()
+  anchor:ClearAllPoints()
+  anchor:SetPoint(GROW_POINT[db.grow], UIParent, "CENTER", db.x, db.y)
+end
+
+-- Left edge of icon i (of n) relative to the fixed point. Growing from the right, the first icon is rightmost,
+-- so existing icons stay put when another appears.
+local function SlotLeft(i, n, size)
+  local step = size + GAP
+  if db.grow == "left" then return (i - 1) * step end
+  if db.grow == "right" then return -size - (i - 1) * step end
+  return (i - 1) * step - (n * size + (n - 1) * GAP) / 2
+end
+
 local function StopDrag()
   if not dragging then return end
   anchor:StopMovingOrSizing()
   local x, y = anchor:GetCenter()
   local ux, uy = UIParent:GetCenter()
-  if x and ux then
+  if db.grow == "left" then x = anchor:GetLeft() elseif db.grow == "right" then x = anchor:GetRight() end
+  if x and y and ux then
     db.x, db.y = x - ux, y - uy
   end
-  anchor:ClearAllPoints()
-  anchor:SetPoint("CENTER", UIParent, "CENTER", db.x, db.y)
+  PlaceAnchor()
   ApplyClicks()
   C_Timer.After(0, function() dragging = false end) -- after this release's OnMouseUp
 end
@@ -450,8 +469,10 @@ local function MakeIcon()
   f.tex:SetAllPoints()
   f.tex:SetTexCoord(0.07, 0.93, 0.07, 0.93)
   f.label = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-  f.label:SetPoint("TOP", f, "BOTTOM", 0, -6)
   f.label:SetTextColor(1, 0.3, 0.3)
+  f.label:SetJustifyH("CENTER")
+  f.label:SetWordWrap(true)
+  if f.label.SetMaxLines then f.label:SetMaxLines(2) end
 
   f.pulse = f:CreateAnimationGroup()
   f.pulse:SetLooping("BOUNCE")
@@ -501,14 +522,24 @@ local function Render()
   end
   local size = db.size
   anchor:SetSize(n * size + (n - 1) * GAP, size)
+  if not dragging then PlaceAnchor() end -- picks up a changed "grow from" setting
   for i, entry in ipairs(missing) do
     local f = icons[i]
     if not f then f = MakeIcon(); icons[i] = f end
     f.entry = entry
     f:SetSize(size, size)
     f:ClearAllPoints()
-    f:SetPoint("LEFT", anchor, "LEFT", (i - 1) * (size + GAP), 0)
+    f:SetPoint("LEFT", anchor, GROW_POINT[db.grow], SlotLeft(i, n, size), 0)
     f.tex:SetTexture(entry.icon or QUESTION_MARK)
+    -- Names alternate below / above so neighbours can't run into each other; each may be as wide as its own
+    -- icon plus the two half-neighbours, and wraps beyond that.
+    f.label:ClearAllPoints()
+    if i % 2 == 1 then
+      f.label:SetPoint("TOP", f, "BOTTOM", 0, -6)
+    else
+      f.label:SetPoint("BOTTOM", f, "TOP", 0, 6)
+    end
+    f.label:SetWidth(2 * size + GAP)
     f.label:SetText(entry.name)
     f.label:SetShown(db.names)
     if db.pulse then
@@ -575,9 +606,8 @@ function ApplyClicks()
   if not clickHost or InCombatLockdown() then return end
   local n = #missing
   local size = db.size
-  local left = db.x - (n * size + (n - 1) * GAP) / 2
   local spells = {}
-  local parts = { size, db.x, db.y, n }
+  local parts = { size, db.x, db.y, n, db.grow }
   for i = 1, MAX_CLICKS do
     local entry = db.click and missing[i]
     spells[i] = entry and CastableSpell(entry) or false
@@ -592,7 +622,7 @@ function ApplyClicks()
       b:SetAttribute("spell", spell)
       b:SetSize(size, size)
       b:ClearAllPoints()
-      b:SetPoint("LEFT", UIParent, "CENTER", left + (i - 1) * (size + GAP), db.y)
+      b:SetPoint("LEFT", UIParent, "CENTER", db.x + SlotLeft(i, n, size), db.y)
       b:Show()
     else
       b.spell = nil
@@ -605,7 +635,7 @@ end
 local function Build()
   anchor = CreateFrame("Frame", "BuffMinderAnchor", UIParent)
   anchor:SetSize(db.size, db.size)
-  anchor:SetPoint("CENTER", UIParent, "CENTER", db.x, db.y)
+  PlaceAnchor()
   anchor:SetFrameStrata("HIGH")
   anchor:SetMovable(true)
   anchor:SetClampedToScreen(true)
@@ -718,8 +748,7 @@ local function Slash(msg)
     Evaluate()
   elseif cmd == "reset" then
     db.x, db.y = DEFAULTS.x, DEFAULTS.y
-    anchor:ClearAllPoints()
-    anchor:SetPoint("CENTER", UIParent, "CENTER", db.x, db.y)
+    PlaceAnchor()
     ApplyClicks()
     Say("position reset.")
   elseif cmd == "debug" then
@@ -751,6 +780,14 @@ local function RegisterSettings()
     end
     Settings.CreateSlider(category, Add("size", "Icon size"), options, "Size of the missing-buff icons.")
   end
+  Settings.CreateDropdown(category, Add("grow", "Grow from"), function()
+    local c = Settings.CreateControlTextContainer()
+    c:Add("center", "Middle")
+    c:Add("left", "Left")
+    c:Add("right", "Right")
+    return c:GetData()
+  end, "Which end of the row stays where you put it. From the left, more reminders extend to the right; "
+    .. "from the right, to the left; from the middle, both ways.")
   Settings.CreateCheckbox(category, Add("names", "Show buff names"), "Show the buff's name under its icon.")
   Settings.CreateCheckbox(category, Add("pulse", "Pulse"), "Make the icons pulse.")
   Settings.CreateCheckbox(category, Add("click", "Click to cast"),
@@ -783,6 +820,7 @@ ev:SetScript("OnEvent", function(self, event, arg1)
     BuffMinderDB = BuffMinderDB or {}
     db = BuffMinderDB
     for k, v in pairs(DEFAULTS) do if db[k] == nil then db[k] = v end end
+    if not GROW_POINT[db.grow] then db.grow = DEFAULTS.grow end
     BuffMinderCharDB = BuffMinderCharDB or {}
     cdb = BuffMinderCharDB
     cdb.tracked = cdb.tracked or {}
