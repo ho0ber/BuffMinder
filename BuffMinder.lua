@@ -14,6 +14,7 @@ local DEFAULTS = {
   grow = "center",     -- which part of the row stays put as it grows: "left", "center" or "right"
   hideResting = false, -- no reminders in inns and cities
   click = true,        -- click a reminder to cast the buff (out of combat)
+  expirePct = 15,      -- also remind when this % of a buff's duration is left, rounded to minutes (0 = off)
   x = 0, y = 150,      -- offset of the reminder row from the screen centre
 }
 local GAP = 10
@@ -22,6 +23,8 @@ local QUESTION_MARK = 134400
 
 local db, cdb -- account settings / per-character { tracked = { {name, id, icon}, ... }, cal = {} }
 local inCombat = false
+local renderForce = true   -- redraw the row even if the list of missing buffs looks unchanged
+local clicksPending = true -- the click layer is out of date (written at the next chance out of combat)
 
 local function Secret(v) return issecretvalue and issecretvalue(v) end
 local function Say(msg) print(PREFIX .. msg) end
@@ -47,8 +50,9 @@ end
 -- Reading the player's buffs
 ------------------------------------------------------------------------------------------------
 -- Returns byName, byId (aura data keyed both ways), or nil when the aura list is secret / unreadable.
+local scanByName, scanById = {}, {}
 local function ScanAuras()
-  local byName, byId = {}, {}
+  local byName, byId = wipe(scanByName), wipe(scanById)
   for i = 1, 255 do
     local ok, aura = pcall(C_UnitAuras.GetAuraDataByIndex, "player", i, "HELPFUL")
     if not ok or Secret(aura) then return nil end
@@ -62,15 +66,46 @@ local function ScanAuras()
 end
 
 -- Tracking is by name, so every rank of a buff counts.
-local function HasBuff(entry, byName, byId)
-  if byName[entry.name] or (entry.id and byId[entry.id]) then return true end
+local function FindAura(entry, byName, byId)
+  local aura = byName[entry.name] or (entry.id and byId[entry.id])
+  if aura then return aura end
   local group = EQUIVALENT[entry.name]
   if group then
     for _, name in ipairs(group) do
-      if byName[name] then return true end
+      if byName[name] then return byName[name] end
     end
   end
-  return false
+end
+
+local function HasBuff(entry, byName, byId)
+  return FindAura(entry, byName, byId) ~= nil
+end
+
+-- Expiry warning. The threshold is a share of the buff's own full duration, rounded to whole minutes, so one
+-- setting suits long and short buffs: at 15%, a 30 minute buff warns at 5 minutes and a 10 minute one at 2.
+-- Buffs so short that the threshold rounds to zero, and buffs without a duration, never warn.
+-- Returns the whole minutes left (at least 1) once the buff is inside its threshold, else nil.
+local function ExpiringMinutes(aura)
+  local pct = db.expirePct
+  if not pct or pct <= 0 then return nil end
+  local duration, expires = aura.duration, aura.expirationTime
+  if Secret(duration) or Secret(expires) or not duration or not expires then return nil end
+  if duration <= 0 or expires <= 0 then return nil end
+  local threshold = math.floor(duration * pct / 100 / 60 + 0.5) * 60
+  if threshold <= 0 then return nil end
+  local left = expires - GetTime()
+  if left > threshold then return nil end
+  return math.max(1, math.ceil(left / 60))
+end
+
+-- [tracked entry] = minutes left, for entries listed as a reminder because they are about to expire.
+local expiring = setmetatable({}, { __mode = "k" })
+
+local function SetExpiring(entry, minutes)
+  if expiring[entry] ~= minutes then
+    expiring[entry] = minutes
+    renderForce = true -- same entry, different look
+  end
 end
 
 local function KnowsSpell(name)
@@ -107,35 +142,41 @@ local function KindLabel(kind)
   return class == "ROGUE" and "poison" or class == "SHAMAN" and "imbue" or "enchant"
 end
 
--- { [16] = { imbue = bool, temporary = bool }, [17] = {...} }, or nil when unreadable.
-local function ReadEnchants()
-  local ok, result = pcall(function()
-    local out = { [16] = {}, [17] = {} }
-    local types = Enum and Enum.ItemEnchantType
-    if C_Item and C_Item.GetWeaponEnchantInfo and types and Enum.WeaponSlot then
-      for slot, weaponSlot in pairs({ [16] = Enum.WeaponSlot.MainHand, [17] = Enum.WeaponSlot.OffHand }) do
-        local list = C_Item.GetWeaponEnchantInfo(weaponSlot)
-        if Secret(list) then return nil end
-        for _, e in ipairs(list or {}) do
+-- { [16] = { imbue = bool, temporary = bool }, [17] = {...} }, or nil when unreadable. The tables are reused.
+local enchantState = { [16] = {}, [17] = {} }
+local function ReadEnchantsInner()
+  local out = enchantState
+  wipe(out[16]); wipe(out[17])
+  local types = Enum and Enum.ItemEnchantType
+  if C_Item and C_Item.GetWeaponEnchantInfo and types and Enum.WeaponSlot then
+    for _, hand in ipairs(HANDS) do
+      local list = C_Item.GetWeaponEnchantInfo(hand.slot == 16 and Enum.WeaponSlot.MainHand or Enum.WeaponSlot.OffHand)
+      if Secret(list) then return nil end
+      if list then
+        for _, e in ipairs(list) do
           if Secret(e) or Secret(e.hasEnchant) or Secret(e.enchantType) then return nil end
           if e.hasEnchant then
             if e.enchantType == types.Imbue then
-              out[slot].imbue = true
+              out[hand.slot].imbue = true
             elseif e.enchantType == types.Temporary then
-              out[slot].temporary = true
+              out[hand.slot].temporary = true
             end
           end
         end
       end
-      return out
     end
-    -- Older API: one enchant per hand, no kinds.
-    local hasMain, _, _, _, hasOff = GetWeaponEnchantInfo()
-    if Secret(hasMain) or Secret(hasOff) then return nil end
-    out[16].temporary = hasMain and true or nil
-    out[17].temporary = hasOff and true or nil
     return out
-  end)
+  end
+  -- Older API: one enchant per hand, no kinds.
+  local hasMain, _, _, _, hasOff = GetWeaponEnchantInfo()
+  if Secret(hasMain) or Secret(hasOff) then return nil end
+  out[16].temporary = hasMain and true or nil
+  out[17].temporary = hasOff and true or nil
+  return out
+end
+
+local function ReadEnchants()
+  local ok, result = pcall(ReadEnchantsInner)
   return ok and result or nil
 end
 
@@ -149,6 +190,7 @@ local function IsWeapon(slot)
 end
 
 -- Appends a reminder for each equipped weapon that lacks a tracked kind.
+local enchantEntries = {}
 local function AddMissingEnchants(list)
   if not next(cdb.enchants) then return end
   local enchants = ReadEnchants()
@@ -157,11 +199,16 @@ local function AddMissingEnchants(list)
     if IsWeapon(hand.slot) then
       for _, kind in ipairs(KINDS) do
         if cdb.enchants[kind] and not enchants[hand.slot][kind] then
-          list[#list + 1] = {
-            name = hand.label .. " " .. KindLabel(kind),
-            icon = GetInventoryItemTexture("player", hand.slot),
-            enchantKind = kind,
-          }
+          -- One lasting entry per hand and kind, so an unchanged row is recognised as unchanged.
+          local key = hand.slot .. kind
+          local entry = enchantEntries[key]
+          if not entry then
+            entry = { name = hand.label .. " " .. KindLabel(kind), enchantKind = kind }
+            enchantEntries[key] = entry
+          end
+          local icon = GetInventoryItemTexture("player", hand.slot)
+          if icon ~= entry.icon then entry.icon = icon; renderForce = true end
+          list[#list + 1] = entry
         end
       end
     end
@@ -455,6 +502,7 @@ local function StopDrag()
     db.x, db.y = x - ux, y - uy
   end
   PlaceAnchor()
+  renderForce, clicksPending = true, true
   ApplyClicks()
   C_Timer.After(0, function() dragging = false end) -- after this release's OnMouseUp
 end
@@ -498,7 +546,12 @@ local function MakeIcon()
   f:SetScript("OnEnter", function(self)
     if not self.entry then return end
     GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-    GameTooltip:SetText(self.entry.name .. " is missing", 1, 0.3, 0.3)
+    local minutes = expiring[self.entry]
+    if minutes then
+      GameTooltip:SetText(self.entry.name .. " expires in " .. minutes .. " min", 1, 0.75, 0.2)
+    else
+      GameTooltip:SetText(self.entry.name .. " is missing", 1, 0.3, 0.3)
+    end
     GameTooltip:AddLine("Shift-click to stop tracking", 1, 1, 1)
     GameTooltip:AddLine("Shift-drag to move", 1, 1, 1)
     GameTooltip:Show()
@@ -513,8 +566,20 @@ local function UpdateMouse()
   for _, f in ipairs(icons) do f:EnableMouse(on) end
 end
 
+-- Called on every evaluation, so it does nothing when the row already shows exactly these reminders.
+local shown = {}
 local function Render()
   local n = #missing
+  if not renderForce and n == #shown then
+    local same = true
+    for i = 1, n do
+      if missing[i] ~= shown[i] then same = false break end
+    end
+    if same then ApplyClicks() return end
+  end
+  renderForce, clicksPending = false, true
+  wipe(shown)
+  for i = 1, n do shown[i] = missing[i] end
   if n == 0 then
     if not dragging then anchor:Hide() end
     ApplyClicks()
@@ -540,7 +605,16 @@ local function Render()
       f.label:SetPoint("BOTTOM", f, "TOP", 0, 6)
     end
     f.label:SetWidth(2 * size + GAP)
-    f.label:SetText(entry.name)
+    local minutes = expiring[entry]
+    if minutes then -- still up, but running out: amber instead of red
+      f.border:SetColorTexture(1, 0.65, 0, 1)
+      f.label:SetTextColor(1, 0.75, 0.2)
+      f.label:SetText(entry.name .. " (" .. minutes .. "m)")
+    else
+      f.border:SetColorTexture(1, 0.15, 0.15, 1)
+      f.label:SetTextColor(1, 0.3, 0.3)
+      f.label:SetText(entry.name)
+    end
     f.label:SetShown(db.names)
     if db.pulse then
       if not f.pulse:IsPlaying() then f.pulse:Play() end
@@ -569,13 +643,13 @@ end
 --   * Their parent is hidden by the game itself ([combat]), so nothing of ours runs at the combat transition
 --     and reminders shown in combat are display-only. It also hides while Shift is held, which hands
 --     shift-click / shift-drag to the plain icons underneath.
---   * ApplyClicks is the only place that touches the buttons. It writes what Render last decided, does nothing
---     in combat, and remembers what it last wrote -- so an update skipped in combat is simply still pending
---     and gets written by the first evaluation after combat (PLAYER_REGEN_ENABLED runs one).
+--   * ApplyClicks is the only place that touches the buttons. It writes what Render last decided and does
+--     nothing in combat. Whatever changes the row sets clicksPending, which is only cleared by a successful
+--     write -- so an update skipped in combat is simply still pending and gets written by the first
+--     evaluation after combat (PLAYER_REGEN_ENABLED runs one).
 local MAX_CLICKS = 8
 local clickHost
 local clicks = {}
-local appliedSig
 
 local function BuildClicks()
   clickHost = CreateFrame("Frame", "BuffMinderClickHost", UIParent, "SecureHandlerStateTemplate")
@@ -603,20 +677,13 @@ local function BuildClicks()
 end
 
 function ApplyClicks()
-  if not clickHost or InCombatLockdown() then return end
+  if not clicksPending or not clickHost or InCombatLockdown() then return end
+  clicksPending = false
   local n = #missing
   local size = db.size
-  local spells = {}
-  local parts = { size, db.x, db.y, n, db.grow }
-  for i = 1, MAX_CLICKS do
-    local entry = db.click and missing[i]
-    spells[i] = entry and CastableSpell(entry) or false
-    parts[#parts + 1] = spells[i] or "-"
-  end
-  local sig = table.concat(parts, "|")
-  if sig == appliedSig then return end
   for i, b in ipairs(clicks) do
-    local spell = spells[i]
+    local entry = db.click and missing[i]
+    local spell = entry and CastableSpell(entry)
     if spell then
       b.spell = spell
       b:SetAttribute("spell", spell)
@@ -629,7 +696,6 @@ function ApplyClicks()
       b:Hide()
     end
   end
-  appliedSig = sig
 end
 
 local function Build()
@@ -646,31 +712,46 @@ end
 ------------------------------------------------------------------------------------------------
 -- Evaluation
 ------------------------------------------------------------------------------------------------
-function Evaluate()
+-- calibrate: also refresh the in-combat detectors' calibration (the slow part; not needed on every event).
+local function Run(calibrate)
   if not cdb or not anchor then return end
   wipe(missing)
-  local suppressed = UnitIsDeadOrGhost("player") or UnitOnTaxi("player") or (db.hideResting and IsResting())
-  if not suppressed and not inCombat then AddMissingEnchants(missing) end
-  if not suppressed and #cdb.tracked > 0 then
-    local byName, byId = ScanAuras()
-    for _, entry in ipairs(cdb.tracked) do
-      local probes = special[entry.name]
-      local present
-      if byName then present = HasBuff(entry, byName, byId) end
-      if probes then
-        if present == nil then
-          present = Infer(entry.name, probes)
-        elseif not inCombat then
-          Calibrate(entry.name, probes, present)
+  local trackingBuffs, trackingEnchants = #cdb.tracked > 0, next(cdb.enchants) ~= nil
+  if (trackingBuffs or trackingEnchants)
+      and not (UnitIsDeadOrGhost("player") or UnitOnTaxi("player") or (db.hideResting and IsResting())) then
+    if trackingEnchants and not inCombat then AddMissingEnchants(missing) end
+    if trackingBuffs then
+      local byName, byId = ScanAuras()
+      for _, entry in ipairs(cdb.tracked) do
+        local probes = special[entry.name]
+        local present, aura
+        if byName then
+          aura = FindAura(entry, byName, byId)
+          present = aura ~= nil
         end
-      end
-      -- Ordinary buffs only out of combat; ones with an in-combat detector whenever we know they're off.
-      if present == false and (probes or not inCombat) then
-        missing[#missing + 1] = entry
+        if probes then
+          if present == nil then
+            present = Infer(entry.name, probes)
+          elseif calibrate and not inCombat then
+            Calibrate(entry.name, probes, present)
+          end
+        end
+        -- Ordinary buffs only out of combat; ones with an in-combat detector whenever we know they're off.
+        local minutes = aura and not inCombat and ExpiringMinutes(aura) or nil
+        SetExpiring(entry, minutes)
+        if minutes or (present == false and (probes or not inCombat)) then
+          missing[#missing + 1] = entry
+        end
       end
     end
   end
   Render()
+end
+
+-- For anything that changed what should be shown or how (tracking, settings, entering or leaving combat).
+function Evaluate()
+  renderForce = true
+  Run(true)
 end
 
 ------------------------------------------------------------------------------------------------
@@ -749,6 +830,7 @@ local function Slash(msg)
   elseif cmd == "reset" then
     db.x, db.y = DEFAULTS.x, DEFAULTS.y
     PlaceAnchor()
+    renderForce, clicksPending = true, true
     ApplyClicks()
     Say("position reset.")
   elseif cmd == "debug" then
@@ -779,6 +861,17 @@ local function RegisterSettings()
       options:SetLabelFormatter(MinimalSliderWithSteppersMixin.Label.Right)
     end
     Settings.CreateSlider(category, Add("size", "Icon size"), options, "Size of the missing-buff icons.")
+
+    local expiry = Settings.CreateSliderOptions(0, 50, 5)
+    if MinimalSliderWithSteppersMixin then
+      expiry:SetLabelFormatter(MinimalSliderWithSteppersMixin.Label.Right, function(value)
+        return value > 0 and (value .. "%") or "Off"
+      end)
+    end
+    Settings.CreateSlider(category, Add("expirePct", "Warn before expiry"), expiry,
+      "Also remind you when a tracked buff has this share of its full duration left, rounded to whole minutes. "
+      .. "At 15%, a 30 minute buff warns with 5 minutes left and a 10 minute buff with 2. Buffs too short to "
+      .. "reach a whole minute never warn. Out of combat only.")
   end
   Settings.CreateDropdown(category, Add("grow", "Grow from"), function()
     local c = Settings.CreateControlTextContainer()
@@ -801,15 +894,40 @@ end
 ------------------------------------------------------------------------------------------------
 -- Events
 ------------------------------------------------------------------------------------------------
--- Probe events (usable, form) can fire in bursts; evaluate at most once per frame.
-local queued = false
-local function Queue()
-  if queued then return end
-  queued = true
-  C_Timer.After(0, function()
-    queued = false
-    Evaluate()
-  end)
+-- Events only ask for an evaluation; however many arrive, one runs per THROTTLE seconds.
+local THROTTLE = 0.2
+local requested = false
+local function RunRequested()
+  requested = false
+  Run(false)
+end
+local function Request()
+  if requested then return end
+  requested = true
+  C_Timer.After(THROTTLE, RunRequested)
+end
+
+-- In combat nothing is shown for ordinary buffs, so nothing is evaluated either -- unless a buff with an
+-- in-combat detector is tracked. Only then do we listen to the (very frequent) events its probes depend on.
+local PROBE_EVENTS = { "SPELL_UPDATE_USABLE", "UPDATE_SHAPESHIFT_FORM", "UPDATE_SHAPESHIFT_FORMS" }
+local combatWatch = false
+
+local function SetCombat(frame, on)
+  inCombat = on
+  combatWatch = false
+  if on then
+    for _, entry in ipairs(cdb.tracked) do
+      if special[entry.name] then combatWatch = true break end
+    end
+  end
+  for _, e in ipairs(PROBE_EVENTS) do
+    if combatWatch then pcall(frame.RegisterEvent, frame, e) else pcall(frame.UnregisterEvent, frame, e) end
+  end
+  Evaluate()
+end
+
+local function Idle()
+  return (inCombat and not combatWatch) or (#cdb.tracked == 0 and not next(cdb.enchants))
 end
 
 local ev = CreateFrame("Frame")
@@ -835,30 +953,30 @@ ev:SetScript("OnEvent", function(self, event, arg1)
   elseif event == "PLAYER_LOGIN" then
     BuildSpecials()
     HookTooltip()
-    inCombat = InCombatLockdown() and true or false
     self:RegisterUnitEvent("UNIT_AURA", "player")
+    self:RegisterUnitEvent("UNIT_INVENTORY_CHANGED", "player")
     for _, e in ipairs({ "PLAYER_REGEN_DISABLED", "PLAYER_REGEN_ENABLED", "PLAYER_ENTERING_WORLD", "PLAYER_DEAD",
-      "PLAYER_ALIVE", "PLAYER_UNGHOST", "PLAYER_UPDATE_RESTING", "UPDATE_SHAPESHIFT_FORM",
-      "UPDATE_SHAPESHIFT_FORMS", "SPELL_UPDATE_USABLE", "MODIFIER_STATE_CHANGED", "UNIT_INVENTORY_CHANGED",
+      "PLAYER_ALIVE", "PLAYER_UNGHOST", "PLAYER_UPDATE_RESTING", "MODIFIER_STATE_CHANGED",
       "PLAYER_EQUIPMENT_CHANGED", "WEAPON_ENCHANT_CHANGED" }) do
       pcall(self.RegisterEvent, self, e)
     end
     if not pcall(self.RegisterEvent, self, "GLOBAL_MOUSE_DOWN") then
       Say("this client can't report shift-clicks; use /buffminder add <buff> instead.")
     end
-    C_Timer.NewTicker(1, Evaluate) -- safety net (taxi, missed events) and keeps the calibration fresh
-    Evaluate()
+    -- Safety net (taxi, expiring weapon enchants, missed events); also keeps the calibration fresh.
+    C_Timer.NewTicker(2, function()
+      if not Idle() then Run(true) end
+    end)
+    SetCombat(self, InCombatLockdown() and true or false)
   elseif event == "GLOBAL_MOUSE_DOWN" then
     OnGlobalMouseDown(arg1)
   elseif event == "MODIFIER_STATE_CHANGED" then
     UpdateMouse()
   elseif event == "PLAYER_REGEN_DISABLED" then
-    inCombat = true
-    Evaluate()
+    SetCombat(self, true)
   elseif event == "PLAYER_REGEN_ENABLED" then
-    inCombat = false
-    Evaluate()
-  else
-    Queue()
+    SetCombat(self, false)
+  elseif not Idle() then
+    Request()
   end
 end)
