@@ -230,6 +230,27 @@ local SPECIAL_DEFS = {
     probeSpells = { 585, 14914, 2061, 139, 8092, 589, 15407 } },
 }
 local special = {} -- [buff name] = { probe, ... }, probe = { key = string, read = function }
+local specialSpell = {} -- [buff name] = spell id that grants it
+
+-- Whether the character currently has the spell behind a special buff (it can be a talent that was respecced
+-- away). If the client offers no way to ask, assume yes rather than hide the reminder for good.
+local function Learned(buffName)
+  local id = specialSpell[buffName]
+  if not id then return true end
+  local asked = false
+  local fns = { IsPlayerSpell, IsSpellKnown, C_SpellBook and C_SpellBook.IsSpellKnown }
+  for i = 1, 3 do -- not ipairs: any of these may be missing on this client
+    local fn = fns[i]
+    if fn then
+      local ok, known = pcall(fn, id)
+      if ok and not Secret(known) then
+        if known then return true end
+        asked = true
+      end
+    end
+  end
+  return not asked
+end
 
 local function ReadStance(buffName)
   for i = 1, GetNumShapeshiftForms() do
@@ -274,6 +295,7 @@ local function BuildSpecials()
       probes[#probes + 1] = { key = "cost:" .. n, read = function() return ReadCost(n) end }
     end
     special[buff] = probes
+    specialSpell[buff] = def.spell
   end
 end
 
@@ -616,7 +638,11 @@ local function Render()
       f.label:SetText(entry.name)
     end
     f.label:SetShown(db.names)
-    if db.pulse then
+    if minutes then -- not gone yet: steady and dimmed, never pulsing
+      f.pulse:Stop()
+      f:SetAlpha(0.5)
+    elseif db.pulse then
+      f:SetAlpha(1)
       if not f.pulse:IsPlaying() then f.pulse:Play() end
     else
       f.pulse:Stop()
@@ -725,7 +751,10 @@ local function Run(calibrate)
       for _, entry in ipairs(cdb.tracked) do
         local probes = special[entry.name]
         local present, aura
-        if byName then
+        if probes and not Learned(entry.name) then
+          present = true -- not learned: nothing to remind about
+          probes = nil
+        elseif byName then
           aura = FindAura(entry, byName, byId)
           present = aura ~= nil
         end
